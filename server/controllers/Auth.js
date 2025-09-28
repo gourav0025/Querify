@@ -1,0 +1,339 @@
+const User = require("../models/User");
+const Otp = require("../models/Otp");
+const otpGenerator = require("otp-generator");
+const bcrypt = require("bcrypt");
+const Profile = require("../models/Profile");
+const mailSender = require("../utils/mailSender");
+const jwt = require("jsonwebtoken")
+
+require("dotenv").config()
+
+// send OTP function
+exports.sendOtp = async(req,res)=>{
+
+    try{
+        // fetch required data
+        const {email} = req.body            // fetch email from body
+
+        // validation
+        if(!email){
+            console.log("email not there in the body")
+            return res.status(400).json({
+                success:false,
+                message:"email is required"
+            })
+        }
+        // check if user is already registered
+        const isUserPresent = await User.findOne({email});
+
+        if(isUserPresent){
+            console.log("isUserPresent" ,isUserPresent);
+            return res.status(400).json({
+                success:false,
+                message:"email already in use"
+            })
+        }
+
+        // generate otp
+        var otp = otpGenerator.generate(6, {
+            upperCaseAlphabets:false,
+            lowerCaseAlphabets:false,
+            specialChars:false
+        });
+        
+        console.log("otp generated " + otp);
+
+        var isOtpPresent = await Otp.findOne({otp});       // check if any doc already has same OTP
+
+        while(isOtpPresent){                              // in loop create new OTPs untill we find one that isn't already present
+
+            otp = otpGenerator.generate(6,{
+                upperCaseAlphabets:false,
+                lowerCaseAlphabets:false,
+                specialChars:false
+            })
+
+            isOtpPresent = await Otp.find({otp});               // check if the currently generated otp is already present in the db
+        }
+        
+        const createdOtpDoc = await  Otp.create({email,otp});  // create entry in db 
+
+        console.log("created otp doc", createdOtpDoc);
+        res.status(200).json({
+            success:true,
+            message:"Otp sent succesfully",
+            data:createdOtpDoc,
+        })
+
+    }
+    catch(err){
+        console.log("error" ,err);
+        console.log("Something went wrong! Can't send Otp")
+
+        return res.status(500).json({
+            success:false,
+            message:err.message,
+        })
+    }
+}
+
+//signup
+exports.signup = async(req,res)=>{
+    try{
+        // data fetch from body
+        const {
+            name,
+            email,
+            password,
+            confirmPassword,
+            otp,
+
+        }  = req.body;
+
+
+        // validation
+
+        if(!name || !email || !password || !confirmPassword  || !otp || confirmPassword != password){        // role will absolutly will be there because we have switch button in the Front end for this
+            return res.status(400).json({
+                success:false,
+                message:"Kindly Recheck your input"
+            })
+        }
+
+        // get most recent otp from db
+        // var recentOtp = await Otp.find({email}).sort({timeStamp : -1}).limit(1); // sort in descending order on the basis of createdAt field's value and extract the first one from it .. giving the most recent otpObjk
+        var recentOtp = await Otp.findOne({email});
+
+        console.log(recentOtp);
+
+        // check if there is any otp found... here, recentOtp should should be an array of length 1;
+        if(!recentOtp){              
+            return res.status(400).json({
+                success:false,
+                message:"OTP wasn't created"
+            })
+        }
+
+        // compare the actual otp with given otp
+        if(recentOtp.otp !== otp){
+            console.log("otp recieved " , otp , "otp from db", recentOtp.otp)
+            return res.status(400).json({
+                success:false,
+                message:"Otp doesn't match"
+            })
+        }
+
+        if(!validatePassword(password)){
+            return res.status(400).json({
+                success:false,
+                message:"invalid password"
+            })
+        }
+
+        // hash the pass
+        const hashedPass = await bcrypt.hash(password,10);
+
+        const profile = await Profile.create({     // create an empty profile doc because we have to put its uid in the User's doc
+            user:null,
+            age:null,
+            gender:null,
+            qualification:null,
+            companyName:null,
+            jobTitle:null,
+            contact:null,
+            city:null,
+            country:null,
+            dateOfBirth: null,
+        });  
+
+        const createdUser = await User.create({
+            name,
+            email,
+            password:hashedPass,
+            profile:profile._id,
+            accountType : "admin",
+            additionalDetials:profile._id,
+            image: `https:api.dicebear.com/5.x/initials/svg?seed=${name}`
+        });
+        
+        // update the profile with the userId
+        const updatedProfile = await Profile.findByIdAndUpdate(profile._id, {user:createdUser._id}, {new:true});
+        
+        // return res/
+        res.status(200).json({
+            success:true,
+            message:"User is registered",
+            data:createdUser,
+        })
+    }
+
+    catch(err){
+        console.log("error",err);
+        
+        return res.status(500).json({
+            success:false,
+            message:err.message
+        })
+    }
+}
+
+const roles = {
+    ADMIN: 'admin',
+    EDITOR: 'editor',
+    VIEWER: 'viewer',
+};
+
+// login 
+exports.login = async(req,res)=>{
+    try{
+       
+        const {email, password} = req.body;                                                  // extract data from req body
+
+     
+        if(!email || !password){                                                             // validation of data 
+            return res.status(403).json({
+                success:false,
+                message:"please enter all details"
+            })
+        }
+       
+        const userDet = await User.findOne({email});                                         // check if user is registered
+
+        if(!userDet){
+            return res.status(401).json({
+                success:false,
+                message:"User is not registerd. Please signup",
+            })
+        }
+        
+        const isPassMatched = await bcrypt.compare(password, userDet.password);              // compare the pass
+
+        
+        if(isPassMatched){                                                                  // generate jwt token 
+
+            const payload = {
+                email: userDet.email,
+                id:userDet._id,
+            }
+            
+            const token = jwt.sign(payload,"secret",{
+                expiresIn:"2h",
+            });
+            
+            // create cookie and send response
+            res.status(200).json({
+                success:true,
+                token,
+                message:"logged in successfully",
+            })
+        }
+        
+        else{
+            return res.status(400).json({
+                success:false,
+                message:"password doesn't match",
+            })
+        }
+      
+    }
+    catch(err){
+        console.log("error",err);
+
+        return res.status(500).json({
+            success:false,
+            message:"Login failiure. Please try again"
+        })
+    }
+}
+
+exports.getUser = async (req,res) =>{
+    try{
+        const userDet = req.user;
+
+        if(!userDet){
+            console.log("token not present");
+            res.status(400).json({
+                success:false,
+                message:"userDetails couldn't be obtained"
+            })
+        }
+
+        const user = await User.findOne({email:userDet.email});
+
+        res.status(200).json({
+            success:true,
+            message:"User details fetched successfully",
+            data:user,
+        })
+    }
+    catch(err){
+        console.log(err);
+        res.status(400).json({
+            success:false,
+            message:"someting went wrong while fetching user details",
+        })
+    }
+}
+
+/*
+// change the password ---> prev pass is known but just want to change
+exports.changePassword = async (req,res)=>{
+    try{
+        const {email,oldPassword, newPassword, confirmNewPassword} = req.body;
+
+        const user = await User.findOne({email});
+
+        if(oldPassword != user.password){
+            return res.status(400).json({
+                success:false,
+                message:"Old password isn't valid",
+            })
+        }
+
+        if(newPassword != confirmNewPassword){
+            return res.status(400).json({
+                success:false,
+                message:"Password and Confirm password doesn't match",
+            })   
+        }
+
+        const updatedUser = await User.findOneAndUpdate(user.email ,{password:newPassword},{new:true} );
+
+        res.status(200).json({
+            success:true,
+            message:"Password changed succesfully",
+            data:updatedUser,
+        })
+
+    }
+    catch(err){
+        console.log(err);
+        return res.status(400).json({
+            success:false,
+            message:""
+        })
+    }
+}
+
+*/
+
+function validatePassword(password) {
+    const minLength = 8; // you can adjust as needed
+  
+    // Check minimum length
+    if (password.length < minLength) {
+      return { valid: false, reason: `Password must be at least ${minLength} characters long.` };
+    }
+  
+    // Check for number
+    if (!/\d/.test(password)) {
+      return { valid: false, reason: "Password must contain at least one number." };
+    }
+  
+    // Check for special character (any non-alphanumeric)
+    if (!/[!@#$%^&*(),.?":{}|<>]/.test(password)) {
+      return { valid: false, reason: "Password must contain at least one special character." };
+    }
+  
+    return { valid: true, reason: "Password is valid." };
+  }
